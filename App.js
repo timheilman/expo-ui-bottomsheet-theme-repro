@@ -1,50 +1,99 @@
 import { BottomSheet, Host } from '@expo/ui';
 import { StatusBar } from 'expo-status-bar';
-import { useState } from 'react';
+import { createContext, useContext, useMemo, useState } from 'react';
 import { Button, StyleSheet, Text, useColorScheme, View } from 'react-native';
 
 /**
- * Minimal reproduction: @expo/ui's web BottomSheet renders its own sheet
- * background from useColorScheme() (black in dark mode, white in light
- * mode). That background updates correctly while the sheet is OPEN and the
- * color scheme changes. But if the color scheme changes while the sheet is
- * CLOSED, then the sheet is reopened, the sheet's own background is stale
- * (still the pre-toggle color), even though ordinary React content
- * rendered as `children` (the "List content" text below) re-renders with
- * the correct, current color scheme on the very same reopen.
+ * Minimal reproduction of a react-native-web bug (necolas/react-native-web#2848):
+ * useColorScheme()'s subscription effect has no dependency array, so it
+ * tears down and re-subscribes its `matchMedia` change listener on every
+ * render instead of just on mount. When two independent useColorScheme()
+ * instances are mounted in the same tree, a prefers-color-scheme change
+ * event dispatched to one instance's listener can be interrupted
+ * mid-dispatch by the other instance's re-render-driven
+ * cleanup/resubscribe cycle -- per DOM semantics, a listener removed
+ * during dispatch never receives that in-flight event, stranding that
+ * instance's state stale until some later, unrelated re-render happens to
+ * catch it up.
+ *
+ * This repro was originally built to isolate a stale-background bug in
+ * @expo/ui's web BottomSheet (which calls useColorScheme() internally).
+ * Bisection found the second, independent useColorScheme() subscriber
+ * (below, ThemeProvider) is the necessary ingredient: a single
+ * useColorScheme() subscriber alone never reproduced it, but adding a
+ * second one always did. BottomSheet itself isn't special -- it's just an
+ * ordinary consumer of the buggy hook, so this file's ThemeProvider
+ * stands in for "any second component that also calls useColorScheme()",
+ * which is an entirely ordinary situation in any non-trivial app.
+ *
+ * Test criterion: the label inside the sheet is ALWAYS rendered in a
+ * fixed, theme-independent color (magenta pill), so it stays legible
+ * regardless of what the sheet's own background is doing. Judge ONLY the
+ * sheet's background color against the scheme shown at the top -- ignore
+ * text entirely.
  *
  * Repro steps (web only):
- *  1. `npm run web`.
- *  2. Open Chrome DevTools -> Cmd/Ctrl+Shift+P -> "Rendering" -> set
- *     "Emulate CSS media feature prefers-color-scheme" to "light" (or use
- *     your OS/browser's own dark mode toggle instead).
- *  3. Tap "Open sheet". Toggle prefers-color-scheme a couple of times
- *     while the sheet stays open -- the sheet's own background updates
- *     live and correctly with each toggle.
+ *  1. `npm install && npm run web`.
+ *  2. Toggle dark/light mode -- the OS/browser setting, or Chrome
+ *     DevTools -> Cmd/Ctrl+Shift+P -> "Rendering" -> "Emulate CSS media
+ *     feature prefers-color-scheme" (NOT "Enable automatic dark mode",
+ *     which is a different, unrelated Chrome feature that force-generates
+ *     a dark theme independent of prefers-color-scheme).
+ *  3. Tap "Open sheet". Confirm its background matches the current scheme
+ *     shown at the top (e.g. light background in light mode).
  *  4. Tap "Close" (or tap the scrim) to dismiss the sheet.
- *  5. Toggle prefers-color-scheme once more while the sheet is closed.
- *  6. Tap "Open sheet" again.
+ *  5. Toggle prefers-color-scheme once while the sheet is closed.
+ *  6. Tap "Open sheet" again. Check the background color.
  *
  * Expected: the sheet's background matches the color scheme set in step 5.
  * Actual: the sheet's background matches whatever color scheme was active
- * *before* step 5 -- stale -- while the "List content" text (ordinary
- * React content, not part of @expo/ui) correctly shows the new scheme's
- * text color, producing a mismatch (e.g. dark text on a light sheet
- * background, or vice versa, illegible).
+ * *before* step 5 -- stale. Toggling again while the sheet is OPEN
+ * updates it correctly and immediately (the bug is specific to a toggle
+ * that happens while closed, then reopening).
  */
-export default function App() {
+
+const ThemeContext = createContext(null);
+
+function ThemeProvider({ children }) {
+  const colorScheme = useColorScheme();
+  const isDark = colorScheme === 'dark';
+  const colors = useMemo(
+    () => ({
+      background: isDark ? '#111827' : '#f9fafb',
+      text: isDark ? '#f9fafb' : '#111827',
+    }),
+    [isDark],
+  );
+  return (
+    <ThemeContext.Provider value={colors}>{children}</ThemeContext.Provider>
+  );
+}
+
+function useTheme() {
+  return useContext(ThemeContext);
+}
+
+function FixedLabel({ children }) {
+  return (
+    <View style={styles.fixedLabelPill}>
+      <Text style={styles.fixedLabelText}>{children}</Text>
+    </View>
+  );
+}
+
+function AppInner() {
   const [isPresented, setIsPresented] = useState(false);
   const colorScheme = useColorScheme();
+  const { background: bgColor, text: textColor } = useTheme();
 
   return (
-    <View style={styles.container}>
-      <Text style={styles.status}>
+    <View style={[styles.container, { backgroundColor: bgColor }]}>
+      <Text style={[styles.status, { color: textColor }]}>
         Current color scheme (per useColorScheme()): {String(colorScheme)}
       </Text>
-      <Text style={styles.instructions}>
-        Toggle "Emulate CSS media feature prefers-color-scheme" in Chrome
-        DevTools' Rendering tab (or your OS/browser dark mode setting) while
-        this sheet is closed, then reopen it.
+      <Text style={[styles.instructions, { color: textColor }]}>
+        Judge ONLY the background color of the sheet below against the
+        scheme shown above. Ignore text legibility/color entirely.
       </Text>
       <Button
         onPress={() => {
@@ -52,6 +101,7 @@ export default function App() {
         }}
         title="Open sheet"
       />
+
       <Host matchContents>
         <BottomSheet
           isPresented={isPresented}
@@ -60,10 +110,9 @@ export default function App() {
           }}
         >
           <View style={styles.sheetContent}>
-            <Text>
-              List content (ordinary React text, re-themes correctly on
-              every reopen -- unlike the sheet's own background behind it)
-            </Text>
+            <FixedLabel>
+              Judge only the background behind this pill
+            </FixedLabel>
             <Button
               onPress={() => {
                 setIsPresented(false);
@@ -73,8 +122,17 @@ export default function App() {
           </View>
         </BottomSheet>
       </Host>
+
       <StatusBar style="auto" />
     </View>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <AppInner />
+    </ThemeProvider>
   );
 }
 
@@ -85,6 +143,18 @@ const styles = StyleSheet.create({
     gap: 12,
     justifyContent: 'center',
     padding: 24,
+  },
+  fixedLabelPill: {
+    backgroundColor: 'rgba(255, 255, 255, 0.92)',
+    borderRadius: 6,
+    borderWidth: 2,
+    borderColor: 'magenta',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  fixedLabelText: {
+    color: 'magenta',
+    fontWeight: 'bold',
   },
   instructions: {
     maxWidth: 360,
